@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">IKBrawlGen</string>
+    <string name="bot_service_description">Умное управление IKBrawlGen (жесты, атаки, уклонение)</string>
+</resources>
