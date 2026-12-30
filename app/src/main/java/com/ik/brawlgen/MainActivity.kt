@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 
@@ -20,17 +21,28 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            // Сохраняем разрешение напрямую в память приложения
             ScreenCaptureService.pendingResultCode = result.resultCode
             ScreenCaptureService.pendingData = result.data
+            ScreenCaptureService.lastError = null
 
-            val serviceIntent = Intent(this, ScreenCaptureService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent)
-            } else {
-                startService(serviceIntent)
+            val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                putExtra("RESULT_CODE", result.resultCode)
+                putExtra("DATA", result.data)
             }
-            startService(Intent(this, OverlayService::class.java))
+
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+                startService(Intent(this, OverlayService::class.java))
+                Toast.makeText(this, "IKBrawlGen v2: Захват запущен", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Ошибка запуска: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(this, "Разрешение отклонено (code=${result.resultCode})", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -43,7 +55,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "IKBrawlGen AI"
+            text = "IKBrawlGen AI v2"
             textSize = 26f
             setPadding(0, 0, 0, 48)
         }
