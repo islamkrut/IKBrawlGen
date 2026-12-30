@@ -20,10 +20,11 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
-                putExtra("RESULT_CODE", result.resultCode)
-                putExtra("DATA", result.data)
-            }
+            // Сохраняем разрешение напрямую в память приложения
+            ScreenCaptureService.pendingResultCode = result.resultCode
+            ScreenCaptureService.pendingData = result.data
+
+            val serviceIntent = Intent(this, ScreenCaptureService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
             } else {
