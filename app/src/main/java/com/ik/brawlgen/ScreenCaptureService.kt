@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -15,24 +16,36 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
-import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 
 class ScreenCaptureService : Service() {
 
     companion object {
+        @Volatile
         var latestFrame: Bitmap? = null
-        var isCapturing = false
+
+        @Volatile
+        var isCapturing: Boolean = false
+
+        @Volatile
+        var lastError: String? = null
     }
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private val handler = Handler(Looper.getMainLooper())
+
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+
+    private var captureWidth = 0
+    private var captureHeight = 0
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastError = null
         startForegroundNotification()
 
         val resultCode = intent?.getIntExtra("RESULT_CODE", -1) ?: -1
@@ -43,52 +56,117 @@ class ScreenCaptureService : Service() {
             intent?.getParcelableExtra("DATA")
         }
 
-        if (resultCode != -1 && data != null) {
-            val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = mpManager.getMediaProjection(resultCode, data)
-            startCapture()
+        if (resultCode == -1 || data == null) {
+            lastError = "НЕТ ДАННЫХ РАЗРЕШЕНИЯ"
+            stopSelf()
+            return START_NOT_STICKY
         }
+
+        try {
+            stopCapture()
+
+            captureThread = HandlerThread("IKBrawlGenCaptureThread").apply { start() }
+            captureHandler = Handler(captureThread!!.looper)
+
+            val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = mpManager.getMediaProjection(resultCode, data)
+            if (projection == null) {
+                lastError = "MP NULL"
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            mediaProjection = projection
+
+            // ОБЯЗАТЕЛЬНО регистрируем Callback до createVirtualDisplay (Android 14–16)
+            projection.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    stopCapture()
+                    stopSelf()
+                }
+            }, captureHandler)
+
+            setupVirtualDisplay(projection)
+        } catch (e: Exception) {
+            lastError = "ERR: ${e.javaClass.simpleName}"
+            stopSelf()
+        }
+
         return START_NOT_STICKY
     }
 
-    private fun startCapture() {
+    private fun setupVirtualDisplay(projection: MediaProjection) {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(metrics)
 
-        // Берём уменьшенную копию (в 2 раза) для скорости анализа
-        val width = metrics.widthPixels / 2
-        val height = metrics.heightPixels / 2
+        // Уменьшаем в 2 раза для быстрого анализа цветов
+        captureWidth = (metrics.widthPixels / 2).coerceAtLeast(320)
+        captureHeight = (metrics.heightPixels / 2).coerceAtLeast(240)
         val density = metrics.densityDpi
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
+        imageReader = ImageReader.newInstance(
+            captureWidth,
+            captureHeight,
+            PixelFormat.RGBA_8888,
+            2
+        ).apply {
+            setOnImageAvailableListener({ reader ->
+                processNextImage(reader)
+            }, captureHandler)
+        }
+
+        virtualDisplay = projection.createVirtualDisplay(
             "IKBrawlGenCapture",
-            width, height, density,
+            captureWidth,
+            captureHeight,
+            density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface, null, handler
+            imageReader?.surface,
+            null,
+            captureHandler
         )
 
         isCapturing = true
-        imageReader?.setOnImageAvailableListener({ reader ->
-            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+    }
+
+    private fun processNextImage(reader: ImageReader) {
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (e: Exception) {
+            null
+        } ?: return
+
+        try {
             val planes = image.planes
+            if (planes.isEmpty()) return
+
             val buffer = planes[0].buffer
             val pixelStride = planes[0].pixelStride
             val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * width
+            val rowPadding = rowStride - pixelStride * captureWidth
+            val paddedWidth = captureWidth + rowPadding / pixelStride
 
-            val bitmap = Bitmap.createBitmap(
-                width + rowPadding / pixelStride,
-                height,
+            val tempBitmap = Bitmap.createBitmap(
+                paddedWidth,
+                captureHeight,
                 Bitmap.Config.ARGB_8888
             )
-            bitmap.copyPixelsFromBuffer(buffer)
-            image.close()
+            tempBitmap.copyPixelsFromBuffer(buffer)
 
-            latestFrame = Bitmap.createBitmap(bitmap, 0, 0, width, height)
-        }, handler)
+            latestFrame = if (paddedWidth == captureWidth) {
+                tempBitmap
+            } else {
+                Bitmap.createBitmap(tempBitmap, 0, 0, captureWidth, captureHeight).also {
+                    tempBitmap.recycle()
+                }
+            }
+            lastError = null
+        } catch (e: Exception) {
+            lastError = "FRAME ERR: ${e.javaClass.simpleName}"
+        } finally {
+            image.close()
+        }
     }
 
     private fun startForegroundNotification() {
@@ -99,12 +177,13 @@ class ScreenCaptureService : Service() {
                 "IKBrawlGen Vision",
                 NotificationManager.IMPORTANCE_LOW
             )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
+
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
                 .setContentTitle("IKBrawlGen активен")
-                .setContentText("Анализ экрана в реальном времени")
+                .setContentText("Захват экрана для анализа боя")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build()
         } else {
@@ -114,15 +193,45 @@ class ScreenCaptureService : Service() {
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build()
         }
-        startForeground(1, notification)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                1,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(1, notification)
+        }
+    }
+
+    private fun stopCapture() {
+        isCapturing = false
+        latestFrame = null
+
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {}
+        virtualDisplay = null
+
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {}
+        imageReader = null
+
+        try {
+            mediaProjection?.stop()
+        } catch (_: Exception) {}
+        mediaProjection = null
+
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
     }
 
     override fun onDestroy() {
+        stopCapture()
         super.onDestroy()
-        isCapturing = false
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
