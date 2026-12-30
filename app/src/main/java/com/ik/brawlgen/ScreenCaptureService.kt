@@ -25,6 +25,12 @@ class ScreenCaptureService : Service() {
 
     companion object {
         @Volatile
+        var pendingResultCode: Int = -1
+
+        @Volatile
+        var pendingData: Intent? = null
+
+        @Volatile
         var latestFrame: Bitmap? = null
 
         @Volatile
@@ -48,8 +54,13 @@ class ScreenCaptureService : Service() {
         lastError = null
         startForegroundNotification()
 
-        val resultCode = intent?.getIntExtra("RESULT_CODE", -1) ?: -1
-        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val resultCode = if (pendingResultCode != -1) {
+            pendingResultCode
+        } else {
+            intent?.getIntExtra("RESULT_CODE", -1) ?: -1
+        }
+
+        val data: Intent? = pendingData ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent?.getParcelableExtra("DATA", Intent::class.java)
         } else {
             @Suppress("DEPRECATION")
